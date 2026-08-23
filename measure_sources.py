@@ -330,7 +330,7 @@ def main():
         print()
 
     radius_m = int(args.radius_km * 1000)
-    osm_hits = osm_with_site = overture_with_site = 0
+    osm_hits = osm_with_site = overture_with_site = phone_matches = 0
     weak_names = []
 
     for i, lead in enumerate(leads, 1):
@@ -343,7 +343,12 @@ def main():
             weak_names.append(lead["name"])
             print("   (!) generic name -- match unreliable, excluded from the count")
 
-        res = osm_lookup(lead["name"], lat, lon, radius_m, args.overpass_url, session)
+        res = osm_lookup(
+            lead["name"], lat, lon, radius_m, args.overpass_url, session,
+            expected_phone=lead.get("phone"),
+        )
+        if res.get("phone_match"):
+            phone_matches += 1
         if res.get("found"):
             osm_hits += 1
             site = res.get("website")
@@ -382,6 +387,7 @@ def main():
     print("=" * 62)
     print(f"RESULT — of {n} businesses Google reported as having no website:")
     print(f"  OSM had a matching entry:              {osm_hits}/{n}")
+    print(f"  ...of those, phone number matched:     {phone_matches}/{osm_hits or 1}")
     print(f"  OSM knew a website Google missed:      {osm_with_site}/{countable}")
     if args.overture:
         print(f"  Overture knew a website Google missed: {overture_with_site}/{countable}")
@@ -404,6 +410,15 @@ def main():
     else:
         print(f"VERDICT: {best} of {countable} checkable 'No Website' leads are wrong.")
         print("         That's a real false-positive rate -- worth building a cross-check.")
+    if osm_hits and phone_matches == 0:
+        print()
+        print("NOTE: OSM matched some businesses but carried no matching phone number")
+        print("      for any of them. leadgen.py's cross-check only *corrects* a lead")
+        print("      on a phone match, so on data like this it will only ever add")
+        print("      'verify' notes -- never fix a lead automatically. That's the")
+        print("      safe behaviour, but it means the cross-check is doing less than")
+        print("      it looks like it is.")
+
     print("\nSpot-check the matches by hand before trusting this number; name")
     print("matching is fuzzy and can pair up two different businesses.")
 
