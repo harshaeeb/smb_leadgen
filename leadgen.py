@@ -390,19 +390,30 @@ def analyze_website(website_url):
     return {"status": "professional", "ai_ready": ai_ready, "detail": detail}
 
 
-def progress_line(name, analysis):
-    """One compact line per site checked, so a long run visibly makes progress."""
+def progress_line(name, analysis, elapsed):
+    """One compact line per site checked, so a long run visibly makes progress.
+
+    Carries the fetch's own wall-clock time, flagged past 5s, specifically so
+    a slow run can be diagnosed from its own output rather than guessed at
+    after the fact -- confirmed necessary on a real run (Frisco/electrician,
+    same 34 sites, 38s one run and 205s minutes later with no code change in
+    between). No code path here can distinguish "a few slow-but-successful
+    sites" from "general variance" without this.
+    """
     label = (name or "")[:38].ljust(38)
+    timing = f"{elapsed:5.1f}s" + (" (slow)" if elapsed > 5 else "")
     status = analysis["status"]
     if status == "professional":
-        return f"{label} ok — has a real site, skipping"
-    if status == "weak":
-        return f"{label} LEAD (tier 2) — {', '.join(analysis['issues'])}"
-    if status == "social_only":
-        return f"{label} LEAD (tier 1) — social page only"
-    if status == "broken":
-        return f"{label} LEAD (tier 1) — {analysis['reason']}"
-    return f"{label} skipped — {analysis['reason']}"
+        body = "ok — has a real site, skipping"
+    elif status == "weak":
+        body = f"LEAD (tier 2) — {', '.join(analysis['issues'])}"
+    elif status == "social_only":
+        body = "LEAD (tier 1) — social page only"
+    elif status == "broken":
+        body = f"LEAD (tier 1) — {analysis['reason']}"
+    else:
+        body = f"skipped — {analysis['reason']}"
+    return f"{label} {timing}  {body}"
 
 
 def cross_check_no_website(leads, city, state, overpass_url=None, pause=2.0):
@@ -666,7 +677,7 @@ def run(city, state, categories, debug_records=None):
     stats = []
     seen_keys = set()
 
-    def record(name, category, reviews, rating, listed_url, verdict, tier, analysis):
+    def record(name, category, reviews, rating, listed_url, verdict, tier, analysis, fetch_seconds=None):
         if debug_records is None:
             return
         detail = (analysis or {}).get("detail", {})
@@ -679,6 +690,7 @@ def run(city, state, categories, debug_records=None):
                 "listed_url": listed_url,
                 "verdict": verdict,
                 "tier": tier,
+                "fetch_seconds": round(fetch_seconds, 2) if fetch_seconds is not None else None,
                 "issues": (analysis or {}).get("issues", []),
                 "reason": (analysis or {}).get("reason"),
                 "final_url": detail.get("final_url"),
@@ -728,15 +740,20 @@ def run(city, state, categories, debug_records=None):
                 website_url, issues_str, ai_ready_str = "", "", "N/A"
                 record(name, category, reviews, rating, "", "no_website", 0, None)
             else:
+                fetch_started = time.time()
                 analysis = analyze_website(website)
+                fetch_elapsed = time.time() - fetch_started
                 status = analysis["status"]
                 checked += 1
-                print(f"    [{checked}/{with_sites}] {progress_line(name, analysis)}", flush=True)
+                print(
+                    f"    [{checked}/{with_sites}] {progress_line(name, analysis, fetch_elapsed)}",
+                    flush=True,
+                )
 
                 if status == "professional":
                     # Logged before discarding: a good site we wrongly rejected
                     # is a false negative nobody would otherwise ever see.
-                    record(name, category, reviews, rating, website, status, None, analysis)
+                    record(name, category, reviews, rating, website, status, None, analysis, fetch_elapsed)
                     continue  # has a real, working, reasonably modern site -- not a lead
 
                 record(
@@ -748,6 +765,7 @@ def run(city, state, categories, debug_records=None):
                     status,
                     None if status == "blocked" else (1 if status == "weak" else 0),
                     analysis,
+                    fetch_elapsed,
                 )
 
                 if status == "blocked":
