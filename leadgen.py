@@ -422,7 +422,7 @@ def cross_check_no_website(leads, city, state, overpass_url=None, pause=2.0):
     Overpass leaves the batch exactly as it was.
     """
     try:
-        from measure_sources import geocode_city, osm_lookup
+        from measure_sources import DEFAULT_OVERPASS_URL, DEFAULT_RADIUS_M, geocode_city, osm_lookup
     except ImportError:
         print("  (measure_sources.py not found — skipping cross-check)")
         return leads, 0, 0
@@ -447,8 +447,8 @@ def cross_check_no_website(leads, city, state, overpass_url=None, pause=2.0):
         print(f"    [{i}/{len(targets)}] {name[:38].ljust(38)}", end=" ", flush=True)
         try:
             res = osm_lookup(
-                name, lat, lon, 40000,
-                overpass_url or "https://overpass-api.de/api/interpreter",
+                name, lat, lon, DEFAULT_RADIUS_M,
+                overpass_url or DEFAULT_OVERPASS_URL,
                 session, expected_phone=lead.get("Phone / Contact"),
             )
         except Exception as e:
@@ -546,14 +546,25 @@ def explain(website_url):
         return
 
     d = analysis["detail"]
+    is_https = has_https(d["final_url"])
+    builder = matching_weak_builder_domain(urlparse(d["final_url"]).netloc.lower())
+    has_viewport = "No mobile viewport tag" not in analysis.get("issues", [])
+    # Each description reflects what was actually found, not just a label for
+    # what a pass would look like -- a FAIL line that reads "has <meta
+    # name=viewport>" is actively misleading about the one thing --explain
+    # exists to show truthfully.
     checks = [
-        ("HTTPS", has_https(d["final_url"]), "loads over https://"),
+        ("HTTPS", is_https, "loads over https://" if is_https else "loads over http:// (not https)"),
         (
             "Custom domain",
-            matching_weak_builder_domain(urlparse(d["final_url"]).netloc.lower()) is None,
-            "not on a free page-builder subdomain",
+            builder is None,
+            "not on a free page-builder subdomain" if builder is None else f"on {builder}",
         ),
-        ("Mobile viewport tag", "No mobile viewport tag" not in analysis.get("issues", []), "has <meta name=viewport>"),
+        (
+            "Mobile viewport tag",
+            has_viewport,
+            "has <meta name=viewport>" if has_viewport else "no <meta name=viewport> tag found",
+        ),
         (
             "Content volume",
             "Thin/minimal content" not in analysis.get("issues", []),

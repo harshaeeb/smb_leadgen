@@ -31,6 +31,7 @@ No API key. Costs nothing. Safe to point at anything.
 
 import argparse
 import json
+import math
 import re
 import sys
 import time
@@ -44,12 +45,29 @@ from openpyxl import load_workbook
 USER_AGENT = "smb-leadgen-measure/1.0 (one-off lead-source coverage measurement)"
 
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
-DEFAULT_OVERPASS_URL = "https://overpass-api.de/api/interpreter"
+
+# Tried in order. overpass-api.de is the most complete public instance but is
+# documented as slow and unstable under load
+# (https://help.openstreetmap.org/questions/47884) -- confirmed in practice
+# here: 8/8 real lookups across two runs came back HTTP 504 or a client-side
+# read timeout. Kumi Systems is the mirror most commonly recommended as an
+# alternative. A 504 there too still fails soft (see osm_lookup): it's a
+# resilience measure, not a guarantee.
+OVERPASS_ENDPOINTS = (
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+)
+DEFAULT_OVERPASS_URL = OVERPASS_ENDPOINTS[0]
 
 # Search radius around the city centre. Google's own results routinely include
 # businesses in neighbouring suburbs (that's how Sawyer Brothers, a Richardson
-# business, showed up under a Plano search), so this has to be generous.
-DEFAULT_RADIUS_M = 40000
+# business, showed up under a Plano search) so this can't be tiny, but 40km
+# combined with an "around" query was almost certainly part of why every real
+# lookup timed out -- "around" costs a per-element distance check across the
+# whole radius, which a bounding box (see osm_lookup) avoids. Trimmed to 25km,
+# which still covers Richardson-from-Plano (~24km centre-to-centre) with room
+# to spare.
+DEFAULT_RADIUS_M = 25000
 
 # Words that carry no identifying signal and only hurt name matching.
 NAME_NOISE = {
@@ -124,6 +142,18 @@ def normalize_phone(value):
     return digits[-10:] if len(digits) >= 10 else ""
 
 
+def _bbox_from_radius(lat, lon, radius_m):
+    """A degree bounding box approximating a circle of radius_m around (lat, lon).
+
+    Looser than the true circle (corners extend past radius_m), which is fine
+    here -- OSM_lookup still needs a name match on top, so a slightly wider
+    box just means a few more candidates to filter, not a correctness problem.
+    """
+    lat_delta = radius_m / 111_320  # metres per degree latitude, ~constant
+    lon_delta = radius_m / (111_320 * max(0.1, math.cos(math.radians(lat))))
+    return (lat - lat_delta, lon - lon_delta, lat + lat_delta, lon + lon_delta)
+
+
 def osm_lookup(business_name, lat, lon, radius_m, overpass_url, session, expected_phone=None):
     """Look one business up in OSM. Returns a result dict, never raises for
     a miss -- a miss is data, not an error.
@@ -133,34 +163,54 @@ def osm_lookup(business_name, lat, lon, radius_m, overpass_url, session, expecte
     that act on the result (rather than just counting it) should require that
     flag: name similarity alone pairs up different businesses, and in the
     qualification pipeline a wrong pairing silently deletes a real lead.
+
+    Tries `overpass_url` first, then falls through the rest of
+    OVERPASS_ENDPOINTS. Confirmed necessary in practice: the default public
+    instance returned HTTP 504 or timed out on every real lookup in initial
+    testing (see OVERPASS_ENDPOINTS). A bounding box is used instead of an
+    "around" radius filter for the same reason -- "around" requires a
+    per-element distance check across the whole search area, while a bbox is
+    a plain coordinate-range comparison Overpass can index directly.
     """
     pattern = name_regex(business_name)
     if not pattern:
         return {"found": False, "note": "no distinctive words to match on"}
 
+    south, west, north, east = _bbox_from_radius(lat, lon, radius_m)
     # nwr = nodes, ways and relations. Businesses are tagged on all three.
     query = f"""
-    [out:json][timeout:30];
-    nwr(around:{radius_m},{lat},{lon})["name"~"{pattern}",i];
+    [out:json][timeout:25];
+    nwr({south:.5f},{west:.5f},{north:.5f},{east:.5f})["name"~"{pattern}",i];
     out tags 20;
     """
-    try:
-        resp = session.post(
-            overpass_url,
-            data={"data": query},
-            headers={"User-Agent": USER_AGENT},
-            timeout=60,
-        )
-    except requests.exceptions.RequestException as e:
-        return {"found": False, "note": f"overpass request failed ({type(e).__name__})"}
 
-    if resp.status_code != 200:
-        return {"found": False, "note": f"overpass HTTP {resp.status_code}"}
+    endpoints = [overpass_url] + [e for e in OVERPASS_ENDPOINTS if e != overpass_url]
+    last_note = "no endpoint tried"
+    for url in endpoints[:2]:  # bound worst-case latency: at most two attempts
+        try:
+            resp = session.post(
+                url,
+                data={"data": query},
+                headers={"User-Agent": USER_AGENT},
+                timeout=30,  # a little above the query's own [timeout:25]
+            )
+        except requests.exceptions.RequestException as e:
+            last_note = f"overpass request failed ({type(e).__name__})"
+            continue
 
-    try:
-        elements = resp.json().get("elements", [])
-    except json.JSONDecodeError:
-        return {"found": False, "note": "overpass returned non-JSON (likely rate-limited)"}
+        if resp.status_code != 200:
+            last_note = f"overpass HTTP {resp.status_code}"
+            continue
+
+        try:
+            elements = resp.json().get("elements", [])
+        except json.JSONDecodeError:
+            last_note = "overpass returned non-JSON (likely rate-limited)"
+            continue
+
+        break
+    else:
+        return {"found": False, "note": last_note}
 
     if not elements:
         return {"found": False, "note": "no OSM entry matching that name nearby"}

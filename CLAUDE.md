@@ -136,6 +136,26 @@ call list — a false negative the operator can never see. So:
   found". Same rule as the blocked-vs-broken taxonomy below: never state a
   fact about the business when what actually happened is that we couldn't ask.
 
+**The default Overpass query is a bounding box against a two-endpoint mirror
+list, not "around" against a single server — confirmed necessary, not
+theoretical.** The first live runs (two batches, 8/8 lookups) came back 100%
+HTTP 504 or client timeout against the original design (`around` radius
+query, `overpass-api.de` only). Both were real, documented causes: `around`
+requires a per-element distance check across the whole radius where a bbox
+is a plain coordinate-range comparison, and `overpass-api.de` is
+publicly documented as slow/unstable under load. `_bbox_from_radius()` plus
+`OVERPASS_ENDPOINTS` (overpass-api.de, then Kumi Systems) fix both.
+`osm_lookup()` tries at most two endpoints per lookup — bounded deliberately,
+since three-plus attempts at a real per-attempt timeout multiplies badly
+across a batch with several "No Website" leads. `DEFAULT_RADIUS_M` also
+dropped from 40km to 25km (still covers Richardson-from-Plano, ~24km
+centre-to-centre) since the wide radius was compounding the `around` cost.
+`leadgen.py`'s `cross_check_no_website()` imports these constants from
+`measure_sources` rather than hardcoding its own — don't let them drift back
+apart. If a future run still shows a high failure rate after this, the next
+lever is trying a third mirror or shrinking the radius further, not
+reverting to `around`.
+
 The whole pass fails soft — any geocode or Overpass problem leaves the batch
 exactly as it was. Don't loosen the phone gate to "catch more"; the cost of a
 wrong correction is a lost lead, and it is invisible.
